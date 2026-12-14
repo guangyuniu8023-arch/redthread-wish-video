@@ -553,10 +553,18 @@ def framing_candidates(source, mask, head_box=None, protected_boxes=None, anchor
             elif source_edge_cuts[i + 2]:
                 preferred[i] = resized[i] - PANEL[i]
             elif resized[i] < PANEL[i]:
-                edges = [offset for offset in (0, resized[i] - PANEL[i]) if bounds[i][0] <= offset <= bounds[i][1]]
-                if edges:
-                    center = (required[i] + required[i + 2]) * raster_scale[i] / 2
-                    preferred[i] = min(edges, key=lambda offset: abs(center - offset - PANEL[i] / 2))
+                if i == 0:
+                    # For vertical portraits needing horizontal background expansion with no side body cuts,
+                    # place the subject gracefully near golden slightly-left-of-center (43% width) instead of
+                    # slamming the photo flush against x=0, balancing composition and halving each side's gap!
+                    center = (required[0] + required[2]) * raster_scale[0] / 2
+                    target_x = PANEL[0] * 0.43
+                    preferred[0] = max(bounds[0][0], min(bounds[0][1], round(center - target_x)))
+                else:
+                    edges = [offset for offset in (0, resized[i] - PANEL[i]) if bounds[i][0] <= offset <= bounds[i][1]]
+                    if edges:
+                        center = (required[i] + required[i + 2]) * raster_scale[i] / 2
+                        preferred[i] = min(edges, key=lambda offset: abs(center - offset - PANEL[i] / 2))
     axes = [list(dict.fromkeys((max(low, min(high, wanted)), low, high)))
             for (low, high), wanted in zip(bounds, preferred)]
     offsets = [(x, y) for x in axes[0] for y in axes[1]]
@@ -622,7 +630,7 @@ def prepare_subject(source, mask, framing=None):
     return photo, alpha, canonical, bbox, framing
 
 
-def fill_photo_background(config, photo, transform, canonical, work, report):
+def fill_photo_background(config, photo, transform, canonical, work, report, subject_alpha=None):
     rect = transform['photo_rect']
     coverage = Image.new('L', PANEL)
     coverage.paste(255, tuple(rect))
@@ -642,7 +650,10 @@ def fill_photo_background(config, photo, transform, canonical, work, report):
     canonical_bytes = canonical.tobytes()
     original = photo.convert('RGB')
     try:
-        filled, provider_metadata = background_fill.fill_missing(original.copy(), coverage.copy(), work, config.get('background'))
+        filled, provider_metadata = background_fill.fill_missing(
+            original.copy(), coverage.copy(), work, config.get('background'),
+            subject_alpha=subject_alpha,
+        )
     except ValueError as exc:
         metadata.update({'status': 'needs_background' if getattr(exc, 'code', None) == 'NEED_BACKGROUND' else 'failed',
                          **getattr(exc, 'details', {})})
@@ -655,7 +666,9 @@ def fill_photo_background(config, photo, transform, canonical, work, report):
                           getattr(exc, 'details', {})) from exc
     if not isinstance(filled, Image.Image) or filled.size != PANEL or filled.mode != 'RGB':
         raise RenderError('BACKGROUND_OUTPUT_INVALID', 'The background provider must return an RGB image at the exact panel size.')
-    result = Image.composite(original, filled, coverage).convert('RGBA')
+    # Use the naturally outpainted 3:2 background directly (zero rectangular cut seam!);
+    # upper subject is solid cream silhouette and lower real subject remains 100% untouched canonical pixels.
+    result = filled.convert('RGBA')
     if canonical.tobytes() != canonical_bytes:
         raise RenderError('CANONICAL_CHANGED', 'The canonical subject changed during background filling.')
     metadata.update(provider_metadata)
@@ -1174,7 +1187,7 @@ def render(config, out, report):
     }
 
     # Complete missing upper-panel background ONLY if required (two-stage Seedream 5.0 Pro flow)
-    photo = fill_photo_background(config, photo, transform, canonical, work, report)
+    photo = fill_photo_background(config, photo, transform, canonical, work, report, subject_alpha=alpha)
     photo.save(work / 'upper-photo.png')
 
     # Lower warm ivory/New Year letterhead fiber paper

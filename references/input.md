@@ -84,7 +84,8 @@ python3 '<包路径>/scripts/render.py' --out '<工作区内本次输出目录>'
 - 不要将密钥写入 JSON 或命令。固定 API 从沙箱环境读取 `ARK_API_KEY`（兼容 `SEEDREAM_API_KEY`），模型读取 `background.model` / `REDTHREAD_SEEDREAM_MODEL` / `ARK_IMAGE_MODEL`。
 - 没有完整 API 配置时，stdout 返回 `status: needs_background`，退出码 `2`，包含 `background.request_image`、`background.reference_image`、`background.prompt`、`background.requested_model`（`Seedream 5.0 Pro`）和 `background.target_size`（`[1200, 800]`）。
 - 按顺序续接：读取内部参考图 → 调用宿主现成生图编辑工具选择 Seedream 5.0 Pro 生成一次（3:2，优先 1200×800 或同比例 2K）→ 上传结果至沙箱 → 在原 JSON 中增加 `"background":{"image":"<上传返回的真实路径>"}` 并保持 `--out` 与其余参数不变 → 重新执行同一固定命令。
-- 固定 helper 锁住有效原照片区域并覆回原像素，生成图仅贡献缺区背景，单侧完整缺区自动做低幅接缝色差修正。
+- 请求图 `work/background-request.png` 使用纯净中性留白（优先纯白 `#FFFFFF` 或纯黑 `#000000`，避免高饱和荧光色块导致白平衡偏色），且竖图无侧边裁切时自动将人物摆放在偏左黄金位（约 `43%` 处），避免死贴单侧边缘。
+- 直接采用 Seedream 5.0 Pro 返回的完整无缝 3:2 扩图作为上方环境底图（不做矩形硬切拼接，彻底消除笔直竖缝），同时上方人物区域由不透明奶油白剪影完全覆盖、下方真实人物像素仍 100% 来自未改动的原图 `canonical`。
 
 ## 返回与检查
 

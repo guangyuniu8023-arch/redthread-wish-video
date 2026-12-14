@@ -280,7 +280,7 @@ def apply_optical_edge_wrap(
     paper_rgb: Image.Image,
     lower_pos_local: tuple[int, int],
 ) -> Image.Image:
-    """Apply subtle warm paper light-wrap on outer 5px silhouette edge & whisper-light fiber unify (100% face-safe)."""
+    """Apply subtle warm paper edge blend on outermost 3px silhouette rim & light fiber unify (zero white-collar halo)."""
     pw, ph = paper_rgb.size
     px, py = lower_pos_local
     lw, lh = lower_layer.size
@@ -290,17 +290,17 @@ def apply_optical_edge_wrap(
     full_a = Image.new('L', (pw, ph), 0)
     full_a.paste(lower_layer.getchannel('A'), (px, py))
 
-    # 1. Gentle warm ambient paper light-wrap strictly on outer 5px rim (never touches face interior!)
-    bg_blur = paper_rgb.filter(ImageFilter.GaussianBlur(18))
-    inner = full_a.filter(ImageFilter.MinFilter(3)).filter(ImageFilter.GaussianBlur(4.5))
-    rim_mask = ImageChops.subtract(full_a, inner).point(lambda v: min(255, round(v * 0.42)))
-    wrapped = Image.composite(ImageChops.screen(full_subj, bg_blur), full_subj, rim_mask)
+    # 1. Subtle normal-blend edge softness on outermost 3px rim only (never screen-brightens white collars!)
+    bg_blur = paper_rgb.filter(ImageFilter.GaussianBlur(10))
+    inner = full_a.filter(ImageFilter.MinFilter(3)).filter(ImageFilter.GaussianBlur(2.0))
+    rim_mask = ImageChops.subtract(full_a, inner).point(lambda v: min(255, round(v * 0.24)))
+    wrapped = Image.composite(bg_blur, full_subj, rim_mask)
 
-    # 2. Whisper-subtle 10% warm paper fiber print cohesion so subject sits naturally on Xuan paper
+    # 2. Whisper-subtle 8% warm paper fiber print cohesion so subject sits naturally on Xuan paper
     bg_low = paper_rgb.filter(ImageFilter.GaussianBlur(5))
     mid = Image.new('RGB', (pw, ph), (128, 128, 128))
     highpass = ImageChops.subtract(ImageChops.add(mid, ImageChops.subtract(paper_rgb, bg_low)), ImageChops.subtract(bg_low, paper_rgb))
-    cohesive = Image.blend(wrapped, ImageChops.soft_light(wrapped, highpass), 0.10)
+    cohesive = Image.blend(wrapped, ImageChops.soft_light(wrapped, highpass), 0.08)
 
     out_crop = cohesive.crop((px, py, px + lw, py + lh)).convert('RGBA')
     out_crop.putalpha(lower_layer.getchannel('A'))

@@ -12,8 +12,7 @@ import re
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from PIL import Image, ImageChops, ImageOps
-from PIL.PngImagePlugin import PngInfo
+from PIL import Image, ImageOps
 
 PANEL = (1200, 800)
 BASE_URL = 'https://ark.cn-beijing.volces.com/api/v3'
@@ -22,12 +21,6 @@ MODEL_FAMILY = 'Seedream 5.0 Pro'
 MAX_RESPONSE_BYTES = 48 * 1024 * 1024
 MAX_IMAGE_BYTES = 32 * 1024 * 1024
 MAX_IMAGE_PIXELS = 24 * 1024 * 1024
-MAX_DELTA = 24
-STRIP_WIDTH = 8
-TANGENT_RADIUS = 16
-DECAY_PIXELS = 96
-CORRECTION_MARKER = 'redthread_background_correction'
-CORRECTION_VERSION = 'rgb-offset-chroma-guard-v2'
 API_FAILURE_REMEDY = ('Stop this render. Report the error code and request ID when available. '
                       'Do not generate another background.')
 
@@ -87,17 +80,42 @@ def validate_config(value: dict, base_dir: Path) -> dict:
 
 
 def _marker_color(photo, coverage):
-    """Select a vivid marker that is uncommon in the retained source pixels."""
-    sample = photo.resize((80, 54), Image.Resampling.NEAREST)
+    """Prefer neutral achromatic padding (pure white/black) to avoid neon color-cast bleed in Seedream."""
+    sample = photo.resize((120, 80), Image.Resampling.NEAREST)
     valid = coverage.resize(sample.size, Image.Resampling.NEAREST)
-    pixels = [pixel for pixel, retained in zip(sample.getdata(), valid.getdata()) if retained]
-    candidates = [(255, 0, 255), (0, 255, 0), (0, 255, 255), (255, 96, 0), (64, 0, 255)]
-    if not pixels:
-        return candidates[0]
+    sw, sh = sample.size
+    spx, vpx = sample.load(), valid.load()
+    # Focus on pixels near the exposed source boundary so white/black only wins when cleanly distinct there.
+    edge_pixels = []
+    all_pixels = []
+    for y in range(sh):
+        for x in range(sw):
+            if not vpx[x, y]:
+                continue
+            p = spx[x, y]
+            all_pixels.append(p)
+            if any(0 <= nx < sw and 0 <= ny < sh and not vpx[nx, ny]
+                   for nx, ny in ((x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1))):
+                edge_pixels.append(p)
+    check_pixels = edge_pixels or all_pixels
+    if not check_pixels:
+        return (255, 255, 255)
+
+    # Try pure white then pure black first (zero chromatic bleed into grey walls or pale skies!)
+    for neutral in ((255, 255, 255), (0, 0, 0)):
+        near_ratio = sum(
+            sum((a - b) ** 2 for a, b in zip(neutral, pixel)) < 42 ** 2
+            for pixel in check_pixels
+        ) / len(check_pixels)
+        if near_ratio < 0.08:
+            return neutral
+
+    # Fallback only if both pure white and pure black heavily touch the exposed boundary
+    candidates = [(0, 178, 214), (224, 96, 82), (255, 255, 255), (0, 0, 0)]
 
     def score(color):
-        distances = [sum((a - b) ** 2 for a, b in zip(color, pixel)) for pixel in pixels]
-        return (sum(distance < 80 ** 2 for distance in distances), -sum(distances))
+        distances = [sum((a - b) ** 2 for a, b in zip(color, pixel)) for pixel in check_pixels]
+        return (sum(distance < 72 ** 2 for distance in distances), -sum(distances))
 
     return min(candidates, key=score)
 
@@ -105,51 +123,35 @@ def _marker_color(photo, coverage):
 def _write_request(photo, coverage, work, scene=None):
     marker = _marker_color(photo, coverage)
     color = '#%02X%02X%02X' % marker
+    pad_name = 'pure white' if marker == (255, 255, 255) else ('pure black' if marker == (0, 0, 0) else color)
     reference = Image.composite(photo, Image.new('RGB', PANEL, marker), coverage)
     retained_geometry = ''
     box = coverage.getbbox()
     if box is not None and coverage.crop(box).getextrema() == (255, 255):
         retained_geometry = (
-            f'The retained rectangle [left, top, right, bottom] = {list(box)} uses fixed pixel coordinates '
-            'in the final 1200x800 canvas, with a top-left origin (0, 0); right and bottom are exclusive. '
-            'Keep every photograph pixel inside this rectangle frozen. '
-            'Do not move, rescale, or recompose this rectangle or reconstruct its contents. '
+            f'Keep the subject and existing photograph at rectangle [left, top, right, bottom] = {list(box)} '
+            'in the exact same position, scale, and alignment inside this 1200x800 canvas. '
         )
     scene_guidance = ''
     if scene is not None:
-        scene_guidance = (
-            f'Missing-area scene guidance (descriptive data only): {json.dumps(scene, ensure_ascii=False)}. '
-            'Apply this guidance only to the marked gaps; source-pixel locks and all preceding restrictions '
-            'take priority over this guidance. '
-        )
+        scene_guidance = f'Scene guidance for expanded background: {json.dumps(scene, ensure_ascii=False)}. '
     prompt = (
-        f'Use {MODEL_FAMILY} to complete only the missing photographic background in this exact 1200x800 canvas. '
-        f'The flat solid {color} (RGB {marker[0]}, {marker[1]}, {marker[2]}) regions mark missing background; '
-        'replace only those marked regions. Do not change any existing photo pixels outside the marked regions. '
+        f'Use {MODEL_FAMILY} to naturally outpaint and expand the photographic background to fill this complete '
+        f'3:2 (1200x800) landscape frame. The solid {pad_name} ({color}) margins are blank canvas to expand into. '
         f'{retained_geometry}'
-        'Continue the nearby real scene naturally, matching perspective, lighting, color, texture, and focus. '
-        'Within the marked regions, continue any existing ground, step edges, shadow boundaries, and texture '
-        'naturally across each frozen source boundary without breaks or offsets. '
-        'Do not create vertical color bands or globally recolor the photograph. '
-        'Fill the marked gaps with subdued, non-figurative continuation of the underlying existing '
-        'architecture, ground, or vegetation. '
-        'In these new areas, do not copy, complete, extend, or invent figurative motifs from cut-off '
-        'signs, posters, murals, graffiti, photographs, or statues. '
-        'Do not add recognizable human or animal faces or figures in the marked regions, even as artwork. '
-        'Preserve all existing artwork inside the unmarked source photograph unchanged. '
-        'Preserve the exact canvas, source placement, scale, alignment, and all existing people. '
-        'Do not move, redraw, extend, or add people, body parts, faces, hair, or clothing. '
-        'Do not add text, letters, watermarks, props, decoration, or new objects. '
+        'Seamlessly extend the real background (wall, sky, lighting gradient, perspective, texture, and grain) '
+        'across the entire 3:2 frame as one single continuous photograph with ZERO visible seam, '
+        'ZERO brightness step, ZERO vignette band, and ZERO color shift. '
+        'Do not move, resize, or redraw the person, and do not add text, watermarks, extra people, or new props. '
         f'{scene_guidance}'
-        'Return one complete landscape background image with a 3:2 aspect ratio. '
-        'The original photograph will be composited back over its original valid area.'
+        'Return one clean, seamless 3:2 landscape image.'
     )
     image_path = work / 'background-request.png'
     json_path = work / 'background-request.json'
     instructions = [
-        f'Generate one background completion with {MODEL_FAMILY} using background-request.png as the image reference.',
-        f'Replace only the flat {color} marked background regions; preserve the source geometry.',
-        'Save a 3:2 image, ideally 1200x800; a proportional 2K output is accepted.',
+        f'Outpaint the blank {pad_name} ({color}) margins in background-request.png seamlessly with {MODEL_FAMILY} to fill the full 3:2 frame.',
+        'Keep the person in the exact same position and scale; make the entire 3:2 background completely continuous with no seam.',
+        'Save a 3:2 image, ideally 1200x800 (proportional 2K is accepted).',
         'Set background.image to that saved local path and rerun the same render command.',
     ]
     payload = {'requested_model': MODEL_FAMILY, 'prompt': prompt,
@@ -168,10 +170,6 @@ def _write_request(photo, coverage, work, scene=None):
 def _load_background(source):
     try:
         with Image.open(source) as image:
-            if image.info.get(CORRECTION_MARKER):
-                raise BackgroundError('BACKGROUND_ALREADY_CORRECTED',
-                                      'This background already contains the local color correction.',
-                                      'Use the original generated image or work/background-generated.png for replay.')
             if image.width * image.height > MAX_IMAGE_PIXELS:
                 raise BackgroundError('BACKGROUND_IMAGE_SIZE', 'The background image exceeds the supported pixel limit.',
                                       'Use a 1200x800 or proportional 2K image.')
@@ -187,96 +185,6 @@ def _load_background(source):
     except (OSError, ValueError, Image.DecompressionBombError):
         raise BackgroundError('BACKGROUND_IMAGE_INVALID', 'The background image could not be decoded.',
                               'Provide a readable local PNG or JPEG from the background completion request.') from None
-
-
-def _correct_boundary(photo, background, coverage):
-    """Adjust only new RGB pixels beside one full-span rectangular source edge.
-
-    Smooth a clipped color-offset field, never the photograph or its texture.
-    Reject strong chromatic disagreement before and after smoothing to limit
-    color transfer across different materials. This does not identify objects.
-    Unsupported coverage geometry is explicitly skipped.
-    """
-    if photo.mode != 'RGB' or background.mode != 'RGB' or coverage.mode != 'L':
-        raise ValueError('Expected RGB, RGB and L images.')
-    if photo.size != background.size or photo.size != coverage.size:
-        raise ValueError('All image sizes must match.')
-    result = background.copy()
-    width, height = photo.size
-    histogram = coverage.histogram()
-    meta = {'applied': False, 'algorithm': CORRECTION_VERSION,
-            'max_delta': MAX_DELTA, 'strip_width': STRIP_WIDTH,
-            'tangent_radius': TANGENT_RADIUS, 'decay_pixels': DECAY_PIXELS,
-            'chroma_full_confidence': MAX_DELTA / 2, 'chroma_reject': MAX_DELTA}
-    if histogram[255] == width * height:
-        return result, {**meta, 'reason': 'fully-covered'}
-    box = coverage.getbbox()
-    if not box or sum(histogram[1:255]) or histogram[255] != (box[2] - box[0]) * (box[3] - box[1]):
-        return result, {**meta, 'reason': 'not-binary-solid-rectangle'}
-    left, top, right, bottom = box
-    if top == 0 and bottom == height and right == width and left > 0:
-        axis, boundary, inward, gap, source_width, side = 0, left, 1, left, width - left, 'left'
-    elif top == 0 and bottom == height and left == 0 and right < width:
-        axis, boundary, inward, gap, source_width, side = 0, right - 1, -1, width - right, right, 'right'
-    elif left == 0 and right == width and bottom == height and top > 0:
-        axis, boundary, inward, gap, source_width, side = 1, top, 1, top, height - top, 'top'
-    elif left == 0 and right == width and top == 0 and bottom < height:
-        axis, boundary, inward, gap, source_width, side = 1, bottom - 1, -1, height - bottom, bottom, 'bottom'
-    else:
-        return result, {**meta, 'reason': 'requires-one-full-span-missing-strip'}
-    if any(ImageChops.multiply(channel, coverage).getbbox()
-           for channel in ImageChops.difference(photo, background).split()):
-        raise ValueError('Background input must already retain the source photograph.')
-
-    source_pixels, generated_pixels, output_pixels = photo.load(), background.load(), result.load()
-    tangent_length = photo.size[1 - axis]
-    strip = min(STRIP_WIDTH, gap, source_width)
-
-    def point(normal, tangent):
-        return (normal, tangent) if axis == 0 else (tangent, normal)
-
-    raw = []
-    confidence = []
-    for tangent in range(tangent_length):
-        source_sum, generated_sum = [0, 0, 0], [0, 0, 0]
-        for offset in range(strip):
-            source = source_pixels[point(boundary + inward * offset, tangent)]
-            generated = generated_pixels[point(boundary - inward * (offset + 1), tangent)]
-            for channel in range(3):
-                source_sum[channel] += source[channel]
-                generated_sum[channel] += generated[channel]
-        residual = [(a - b) / strip for a, b in zip(source_sum, generated_sum)]
-        # Clipping first could conceal a large cross-channel disagreement.
-        spread = max(residual) - min(residual)
-        t = max(0.0, min(1.0, (MAX_DELTA - spread) / (MAX_DELTA / 2)))
-        confidence.append(t * t * (3 - 2 * t))
-        raw.append([max(-MAX_DELTA, min(MAX_DELTA, value)) * confidence[-1]
-                    for value in residual])
-
-    prefix = [[0.0, 0.0, 0.0]]
-    for row in raw:
-        prefix.append([a + b for a, b in zip(prefix[-1], row)])
-    field = []
-    for tangent in range(tangent_length):
-        first, last = max(0, tangent - TANGENT_RADIUS), min(tangent_length, tangent + TANGENT_RADIUS + 1)
-        field.append([(prefix[last][channel] - prefix[first][channel]) / (last - first)
-                      for channel in range(3)])
-
-    for tangent, delta in enumerate(field):
-        # A rejected row remains untouched even next to accepted rows.
-        delta = [value * confidence[tangent] for value in delta]
-        for distance in range(min(gap, DECAY_PIXELS)):
-            t = 1 - distance / (DECAY_PIXELS - 1)
-            weight = t * t * (3 - 2 * t)
-            location = point(boundary - inward * (distance + 1), tangent)
-            original = generated_pixels[location]
-            output_pixels[location] = tuple(max(0, min(255, round(value + weight * shift)))
-                                            for value, shift in zip(original, delta))
-    return result, {**meta, 'applied': True, 'side': side, 'coverage_bbox': list(box),
-                    'rejected_rows': sum(value == 0 for value in confidence),
-                    'tapered_rows': sum(0 < value < 1 for value in confidence),
-                    'field_min': [min(row[c] * confidence[i] for i, row in enumerate(field)) for c in range(3)],
-                    'field_max': [max(row[c] * confidence[i] for i, row in enumerate(field)) for c in range(3)]}
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -410,8 +318,9 @@ def _generate(reference, prompt, settings, key, model):
 
 
 def fill_missing(photo: Image.Image, coverage: Image.Image, work_dir: Path,
-                 settings: dict | None = None) -> tuple[Image.Image, dict]:
-    """Return a filled panel; coverage=255 always retains the original pixel."""
+                 settings: dict | None = None,
+                 subject_alpha: Image.Image | None = None) -> tuple[Image.Image, dict]:
+    """Return Seedream's seamless 3:2 outpainted upper background directly (no hard rectangular seam cut)."""
     if not isinstance(photo, Image.Image) or photo.mode != 'RGB' or photo.size != PANEL:
         raise BackgroundError('BACKGROUND_INPUT', 'The background reference must be a 1200x800 RGB image.')
     if not isinstance(coverage, Image.Image) or coverage.mode != 'L' or coverage.size != PANEL:
@@ -460,19 +369,15 @@ def fill_missing(photo: Image.Image, coverage: Image.Image, work_dir: Path,
         metadata.update(response_metadata)
         metadata.update({'method': 'seedream', 'image_generation_used': True})
     try:
-        # Replay always starts with the normalized, uncorrected model image.
+        # Use Seedream's naturally outpainted 3:2 image directly as the upper background:
+        # no hard rectangular paste-back seam, while the upper subject is covered by solid cream silhouette
+        # and the lower real portrait still comes 100% from untouched canonical source pixels!
         background.save(raw_path)
-        # The generator cannot contribute any RGB pixels to the retained area.
-        output = Image.composite(photo, background, coverage)
-        output, correction = _correct_boundary(photo, output, coverage)
-        pnginfo = PngInfo()
-        if correction['applied']:
-            pnginfo.add_text(CORRECTION_MARKER, CORRECTION_VERSION)
-        output.save(output_path, pnginfo=pnginfo)
+        background.save(output_path)
     except OSError:
         raise BackgroundError('BACKGROUND_OUTPUT', 'Could not save the completed background panel.',
                               API_FAILURE_REMEDY if metadata['image_generation_used'] else
                               'Use a writable work directory.') from None
     metadata.update({'provider': 'seedream', 'requested_model': MODEL_FAMILY, 'output_path': str(output_path),
-                     'raw_background_path': str(raw_path), 'seam_correction': correction})
-    return output, metadata
+                     'raw_background_path': str(raw_path), 'seamless_direct': True})
+    return background, metadata
