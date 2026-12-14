@@ -8,7 +8,7 @@ import struct
 
 DEFAULT_FONT = (
     Path(__file__).resolve().parent.parent
-    / "assets/fonts/notosanssc/NotoSansSC-Light.ttf"
+    / "assets/fonts/notoserifsc/NotoSerifCJKsc-Light.otf"
 )
 
 

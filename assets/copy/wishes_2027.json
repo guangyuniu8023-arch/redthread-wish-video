@@ -102,9 +102,9 @@
   },
   "colors": {
     "silhouette": "#FCF4E0",
-    "paper": "#EDE5D3",
-    "title": "#7E1E16",
-    "word": "#8E3C34",
+    "paper": "#F0E1C6",
+    "title": "#7A1812",
+    "word": "#C29589",
     "connector": "#94221B"
   }
 }

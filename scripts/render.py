@@ -30,8 +30,8 @@ import video_export
 import wordcloud_layout
 
 ROOT = Path(__file__).resolve().parents[1]
-FONT_LIGHT = ROOT / 'assets/fonts/notosanssc/NotoSansSC-Light.ttf'
-FONT_BOLD = ROOT / 'assets/fonts/notosanssc/NotoSansSC-Bold.ttf'
+FONT_LIGHT = ROOT / 'assets/fonts/notoserifsc/NotoSerifCJKsc-Light.otf'
+FONT_BOLD = ROOT / 'assets/fonts/notoserifsc/NotoSerifCJKsc-Bold.otf'
 PAPER = ROOT / 'assets/paper/theme-fiber-paper.jpg'
 DASHED_TEMPLATES = ROOT / 'assets/connectors/dashed_loop_templates.json'
 BGM = ROOT / 'assets/audio/bgm.m4a'
@@ -45,8 +45,8 @@ EDGE_ALPHA_THRESHOLD = 5
 DEFAULT_PAPER_THEME = '#EDE5D3'
 DEFAULT_LETTERHEAD_THEME = '#F0E1C6'
 DEFAULT_SILHOUETTE = '#FCF4E0'
-DEFAULT_TITLE_COLOR = '#7E1E16'
-DEFAULT_WORD_COLOR = '#8E3C34'
+DEFAULT_TITLE_COLOR = '#7A1812'
+DEFAULT_WORD_COLOR = '#C29589'
 DEFAULT_CONNECTOR_COLOR = '#94221B'
 
 
@@ -339,10 +339,10 @@ def check_font_coverage(font_path, texts):
                 missing.append(char)
     except (OSError, ValueError, IndexError, struct.error, SystemExit) as exc:
         raise RenderError('ASSET_INVALID', f'The bundled font {font_path.name} cannot be parsed: {exc}',
-                          'Restore assets/fonts/notosanssc/ from the original package.') from exc
+                          'Restore assets/fonts/notoserifsc/ from the original package.') from exc
     if missing:
         raise RenderError('MISSING_GLYPHS', f'{font_path.name} does not contain: ' + ''.join(dict.fromkeys(missing)),
-                          'Use standard Simplified Chinese / ASCII characters supported by Noto Sans SC.')
+                          'Use standard Simplified Chinese / ASCII characters supported by Noto Serif CJK SC.')
 
 
 def supplied_mask(path, source_size):
