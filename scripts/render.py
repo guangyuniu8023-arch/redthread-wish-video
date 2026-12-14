@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render Redthread Wish-Cloud Video (2027 edition); generate only missing upper-panel background."""
+"""Render Redthread Wish-Cloud Video (2027 edition) with optional direct 3:2 expanded upper background."""
 from __future__ import annotations
 
 import argparse
@@ -122,7 +122,7 @@ def validate_config(data, base_dir):
         'title', 'words', 'english', 'japanese',
         'theme', 'paper_style', 'accent', 'word_color', 'connector_color', 'silhouette', 'glow',
         'loop_side', 'video_size', 'fireworks', 'fireworks_style', 'seed', 'anchor', 'subject_point',
-        'segmentation', 'background',
+        'segmentation', 'background_image', 'background',
     }
     unknown = set(data) - allowed_fields
     if unknown:
@@ -147,23 +147,25 @@ def validate_config(data, base_dir):
     else:
         data['words'] = list(defaults['words'])
 
-    for name in ('source', 'mask'):
-        if name in data:
-            if not isinstance(data[name], str) or not data[name]:
-                raise RenderError('INVALID_CONFIG', f'{name} must be an image path.')
+    for name in ('source', 'mask', 'background_image'):
+        if name in data and data[name] is not None:
+            if not isinstance(data[name], str) or not data[name] or '\0' in data[name] or '://' in data[name]:
+                raise RenderError('INVALID_CONFIG', f'{name} must be a local image path.')
             p = Path(data[name]).expanduser()
             data[name] = p.resolve() if p.is_absolute() else (base_dir / p).resolve()
+        elif name == 'background_image' and name in data:
+            data.pop(name)
 
-    if 'background' in data:
-        import background_fill
-        try:
-            data['background'] = background_fill.validate_config(data['background'], base_dir)
-        except ValueError as exc:
-            raise RenderError(getattr(exc, 'code', 'INVALID_CONFIG'), getattr(exc, 'message', str(exc)),
-                              getattr(exc, 'remedy', ''), getattr(exc, 'details', {})) from exc
-        if 'image' in data['background']:
-            image_path = Path(data['background']['image']).expanduser()
-            data['background']['image'] = image_path.resolve() if image_path.is_absolute() else (base_dir / image_path).resolve()
+    # Backwards-compatible alias: accept {"background": {"image": "<path>"}} seamlessly
+    if 'background' in data and data['background'] is not None:
+        if not isinstance(data['background'], dict):
+            raise RenderError('INVALID_CONFIG', 'background must be a JSON object if provided.')
+        bg_img = data['background'].get('image')
+        if bg_img is not None and 'background_image' not in data:
+            if not isinstance(bg_img, str) or not bg_img or '\0' in bg_img or '://' in bg_img:
+                raise RenderError('INVALID_CONFIG', 'background.image must be a local image path.')
+            p = Path(bg_img).expanduser()
+            data['background_image'] = p.resolve() if p.is_absolute() else (base_dir / p).resolve()
 
     for name in ('anchor', 'subject_point'):
         if name in data:
@@ -630,52 +632,77 @@ def prepare_subject(source, mask, framing=None):
     return photo, alpha, canonical, bbox, framing
 
 
+def _cover_resize_panel(image: Image.Image) -> Image.Image:
+    """Cover-crop and resize any landscape/3:2 expanded background image cleanly to exact 1200x800 PANEL."""
+    w, h = image.size
+    scale = max(PANEL[0] / w, PANEL[1] / h)
+    nw, nh = max(PANEL[0], round(w * scale)), max(PANEL[1], round(h * scale))
+    resized = image.resize((nw, nh), Image.Resampling.LANCZOS)
+    x0, y0 = (nw - PANEL[0]) // 2, (nh - PANEL[1]) // 2
+    return resized.crop((x0, y0, x0 + PANEL[0], y0 + PANEL[1]))
+
+
 def fill_photo_background(config, photo, transform, canonical, work, report, subject_alpha=None):
+    """Use supplied 3:2 expanded background_image directly, or use full-bleed original photo with zero scripts."""
     rect = transform['photo_rect']
-    coverage = Image.new('L', PANEL)
-    coverage.paste(255, tuple(rect))
     missing = PANEL[0] * PANEL[1] - (rect[2] - rect[0]) * (rect[3] - rect[1])
-    metadata = {'required': bool(missing), 'filled_pixels': missing,
-                'coverage_rect': list(rect), 'generated_foreground_used': False,
-                'source_pixels_unchanged': True, 'canonical_unchanged': True}
+    bg_path = config.get('background_image')
+    metadata = {
+        'required': bool(missing),
+        'filled_pixels': missing,
+        'coverage_rect': list(rect),
+        'generated_foreground_used': False,
+        'canonical_unchanged': True,
+    }
     report['background'] = metadata
+
+    if bg_path is not None:
+        canonical_bytes = canonical.tobytes()
+        try:
+            with Image.open(bg_path) as im:
+                bg_rgb = _cover_resize_panel(ImageOps.exif_transpose(im).convert('RGB'))
+        except (OSError, ValueError) as exc:
+            raise RenderError('BACKGROUND_IMAGE_INVALID', f'Could not read background_image: {exc}',
+                              'Pass a readable local 3:2 PNG/JPG path in background_image.') from exc
+        if canonical.tobytes() != canonical_bytes:
+            raise RenderError('CANONICAL_CHANGED', 'The canonical subject changed during background loading.')
+        metadata.update({
+            'method': 'direct-3x2-background',
+            'image_generation_used': True,
+            'background_image': str(bg_path),
+            'seamless_direct': True,
+        })
+        report['image_generation_used'] = True
+        return bg_rgb.convert('RGBA')
+
     if not missing:
-        metadata.update({'method': 'not-required', 'image_generation_used': False})
+        metadata.update({'method': 'not-required', 'image_generation_used': False, 'source_pixels_unchanged': True})
         report['image_generation_used'] = False
         return photo
-    if 'prefer_side' in config.get('background', {}):
-        metadata['requested_prefer_side'] = config['background']['prefer_side']
-    import background_fill
-    coverage.save(work / 'background-coverage.png')
-    canonical_bytes = canonical.tobytes()
-    original = photo.convert('RGB')
-    try:
-        filled, provider_metadata = background_fill.fill_missing(
-            original.copy(), coverage.copy(), work, config.get('background'),
-            subject_alpha=subject_alpha,
-        )
-    except ValueError as exc:
-        metadata.update({'status': 'needs_background' if getattr(exc, 'code', None) == 'NEED_BACKGROUND' else 'failed',
-                         **getattr(exc, 'details', {})})
-        if metadata.get('request_image'):
-            metadata['reference_image'] = {'type': 'image', 'path': str(metadata['request_image']),
-                                           'relative_path': artifact_relative_path(metadata['request_image']),
-                                           'mime_type': 'image/png', 'width': PANEL[0], 'height': PANEL[1]}
-        raise RenderError(getattr(exc, 'code', 'BACKGROUND_FAILED'), getattr(exc, 'message', str(exc)),
-                          getattr(exc, 'remedy', 'Check the background provider or supply background.image.'),
-                          getattr(exc, 'details', {})) from exc
-    if not isinstance(filled, Image.Image) or filled.size != PANEL or filled.mode != 'RGB':
-        raise RenderError('BACKGROUND_OUTPUT_INVALID', 'The background provider must return an RGB image at the exact panel size.')
-    # Use the naturally outpainted 3:2 background directly (zero rectangular cut seam!);
-    # upper subject is solid cream silhouette and lower real subject remains 100% untouched canonical pixels.
-    result = filled.convert('RGBA')
-    if canonical.tobytes() != canonical_bytes:
-        raise RenderError('CANONICAL_CHANGED', 'The canonical subject changed during background filling.')
-    metadata.update(provider_metadata)
-    metadata.update({'coverage_rect': list(rect), 'generated_foreground_used': False,
-                     'source_pixels_unchanged': True, 'canonical_unchanged': True})
-    report['image_generation_used'] = bool(metadata.get('image_generation_used'))
-    return result
+
+    # Original photo cannot cover 3:2 full-bleed without background_image -> ask host to expand original photo's
+    # real background directly into a clean 3:2 image (no padded request script needed!).
+    prompt = (
+        '基于这张原图的真实环境背景，去除人物，将背景自然无缝地向外扩展为一张完整的 3:2（1200×800）横幅纯净背景图；'
+        '保持原图的光线、色调、墙面/天空/风景质感与景深完全一致，无拼接缝、无人物、无文字、无水印。'
+    )
+    details = {
+        'requested_model': 'Seedream 5.0 Pro',
+        'target_size': list(PANEL),
+        'source_image': str(config['source']),
+        'prompt': prompt,
+        'instructions': [
+            '直接以原图作为参考调用宿主生图模型（Seedream 5.0 Pro），按原图背景自然扩展生成一张完整 3:2 纯净背景图（不含人物）。',
+            '将生成的 3:2 背景图上传到沙箱，在原 JSON 中增加 "background_image": "<沙箱路径>" 后重新运行同一命令。',
+        ],
+    }
+    metadata.update({'status': 'needs_background', **details})
+    raise RenderError(
+        'NEED_BACKGROUND',
+        'The source photo cannot fill the 3:2 upper panel without cropping the protected subject; provide a 3:2 expanded background_image.',
+        'Use the host image-generation tool directly on the original photo to expand its background cleanly to 3:2, set background_image, and rerun.',
+        details,
+    )
 
 
 def _feather_floating_cuts(layer, edges, position):

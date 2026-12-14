@@ -26,7 +26,7 @@ Agent 看原图后填写 JSON 数据，不要求用户手写，也不临时编�
 | `fireworks_style` | 默认省略 | 全屏烟花视觉风格，可选 `"handdrawn-foil"`（默认，A+D 手绘蜡笔拼贴烟花 + 烫金星芒与金箔碎）、`"handdrawn"`（仅手绘蜡笔烟花）、`"foil"`（仅烫金星芒与金箔碎）或 `"none"`（关闭）。 |
 | `anchor` | 默认省略 | 由脚本自动沿下方人物外侧轮廓选点。仅用户明确指定红虚线收口点时填写 `[x, y]`。 |
 | `seed` | 可选 | 整数，默认 `29`，用于复现，不用于循环尝试。 |
-| `background` | 可选 | [背景补全配置](#背景补全)。只有上方缺少环境时才使用。 |
+| `background_image` | 竖图扩背景时选填 | 宿主直接调用 Seedream 5.0 Pro 基于原图背景自然扩展生成的 3:2 纯净背景图沙箱路径（不含人物）；横图环境充足时省略。兼容旧写法 `background.image`。 |
 
 兼容字段：若调用方仍传入旧版 `english` / `japanese` 字段，脚本静默兼容不报错，渲染仍严格遵循动态祝福词云视频规范。
 
@@ -44,7 +44,7 @@ Agent 看原图后填写 JSON 数据，不要求用户手写，也不临时编�
 | 投放图片 | `sandbox_upload_files`；按工具 schema 提供 `files` 中的 `alias`、`target_path`。原图、遮罩及必要的背景生成结果都须取得可用沙箱路径。 |
 | 投放包 | `sandbox_upload_skills`；上传完整 Skill 包并使用返回的包路径。 |
 | 固定合成 | `sandbox_exec_command`；传 `command`，工作区根目录用 `cwd: "."`。 |
-| 外部背景生成 | `submit_gen_image` 或宿主现成编辑工具；按真实 schema 选择 Seedream 5.0 Pro，提供返回的参考图和提示词。不要推测参数名。 |
+| 外部背景扩图 | `submit_gen_image` 或宿主现成生图工具；仅竖图/紧凑构图需要时，直接以**原图**为参考调用 Seedream 5.0 Pro，生成一张 3:2 纯净无人物背景图并上传传入 `background_image`。不要推测参数名。 |
 | 查看与发布 | `sandbox_download_files`；查看时读取 `work/review-sheet.jpg`（及必要时的 `work/frame-end.png`），不发布内部图片；最终发布时将 `outputs/final.mp4` 加入 `publish_file_paths`（若要求同时列入读取列表则一并加入）。 |
 
 文件工具返回的 `hostpath` 属于该工具指定的环境。将其交给支持该来源的上传或编辑工具；只有上传结果确认可在沙箱访问后，才用于 `source`、`mask` 或 `background.image`。素材编号、alias、URL 和宿主路径都不能直接假设为沙箱本地路径。
@@ -75,17 +75,15 @@ python3 '<包路径>/scripts/render.py' --out '<工作区内本次输出目录>'
 
 脚本校正 EXIF 后检查尺寸。分割产物须保留原画布，不得裁切、移动或缩放。不手写代码转换或重新粘贴。彩色不透明图片、空遮罩和全白遮罩不合法。误选主体、漏物或背景残片须用现成抠图工具修正。
 
-## 背景补全
+## 背景扩图
 
-固定内部画布为 1200×1600，上下各 1200×800。脚本先寻找能保留保护范围的原照片满幅取景。只有环境不足时，才等比放入受保护原图并补上方空缺。源图已有切口仍须贴对应画布边缘。背景生成不能补造身体或道具。
+固定内部画布为 1200×1600，上下各 1200×800（3:2）。
 
-背景配置字段（`provider`、`prefer_side`、`image`、`scene`、`model`、`timeout`、`base_url`）与两阶段续接机制与原版 `redthread-classic-simple` 完全一致：
-
-- 不要将密钥写入 JSON 或命令。固定 API 从沙箱环境读取 `ARK_API_KEY`（兼容 `SEEDREAM_API_KEY`），模型读取 `background.model` / `REDTHREAD_SEEDREAM_MODEL` / `ARK_IMAGE_MODEL`。
-- 没有完整 API 配置时，stdout 返回 `status: needs_background`，退出码 `2`，包含 `background.request_image`、`background.reference_image`、`background.prompt`、`background.requested_model`（`Seedream 5.0 Pro`）和 `background.target_size`（`[1200, 800]`）。
-- 按顺序续接：读取内部参考图 → 调用宿主现成生图编辑工具选择 Seedream 5.0 Pro 生成一次（3:2，优先 1200×800 或同比例 2K）→ 上传结果至沙箱 → 在原 JSON 中增加 `"background":{"image":"<上传返回的真实路径>"}` 并保持 `--out` 与其余参数不变 → 重新执行同一固定命令。
-- 请求图 `work/background-request.png` 使用纯净中性留白（优先纯白 `#FFFFFF` 或纯黑 `#000000`，避免高饱和荧光色块导致白平衡偏色），且竖图无侧边裁切时自动将人物摆放在偏左黄金位（约 `43%` 处），避免死贴单侧边缘。
-- 直接采用 Seedream 5.0 Pro 返回的完整无缝 3:2 扩图作为上方环境底图（不做矩形硬切拼接，彻底消除笔直竖缝），同时上方人物区域由不透明奶油白剪影完全覆盖、下方真实人物像素仍 100% 来自未改动的原图 `canonical`。
+- **横图 / 视野充足照片**：原照片可直接满幅铺满上方 3:2，**无需调用生图模型**，省略 `background_image` 一步直出。
+- **竖图 / 紧凑大头照**：无需任何扩图脚本或白边参考图——直接以**原图**作为参考调用宿主生图模型（Seedream 5.0 Pro），提示词核心意思为：
+  > 基于这张原图的真实环境背景，去除人物，将背景自然无缝扩展成一张完整的 3:2 横幅纯净背景图；保持原图的光线、色调、墙面/天空/风景质感与景深完全一致，无拼接缝、无人物、无文字、无水印。
+- 将生成的 3:2 纯净背景图上传至沙箱，在 JSON 中传入 `"background_image": "<沙箱路径>"`（也兼容旧写法 `"background": {"image": "<沙箱路径>"}`），脚本会将其等比铺满上方 1200×800（无任何硬切拼接缝），上方人物由奶油白剪影完整覆盖，下方真实人物仍 100% 使用未改动的原图 `canonical`。
+- 若此前未提供 `background_image` 且原图无法在不裁头的前提下满幅铺满 3:2，脚本会返回 `status: needs_background`（退出码 `2`），按上述方式补传 `background_image` 重跑一次即可。
 
 ## 返回与检查
 
